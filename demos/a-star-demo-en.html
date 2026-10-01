@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>A* Visualization</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px; background: #fafafa; }
+  canvas { border: 1px solid #ddd; display: block; max-width: 100%; height: auto; background: #fff; }
+  .controls { margin-bottom: 8px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, select { padding: 5px 12px; cursor: pointer; border: 1px solid #ccc; background: #fff; border-radius: 4px; }
+  button:hover { background: #f0f0f0; }
+  .legend { margin: 8px 0; font-size: 13px; color: #555; }
+  .legend span { display: inline-flex; align-items: center; margin-right: 12px; }
+  .swatch { width: 12px; height: 12px; display: inline-block; margin-right: 4px; border: 1px solid #ccc; border-radius: 2px; }
+  .status { font-size: 13px; color: #666; margin-top: 8px; }
+  .hint { font-size: 12px; color: #888; margin-top: 4px; }
+  .hint b.g { color: #1976d2; }
+  .hint b.f { color: #111; }
+  .hint b.h { color: #d32f2f; }
+</style>
+</head>
+<body>
+
+<div class="controls">
+  <button id="stepBtn">Step</button>
+  <button id="backBtn">Back</button>
+  <button id="autoBtn">Auto</button>
+  <button id="randomBtn">Random Walls</button>
+  <button id="resetBtn">Reset</button>
+  <label>Speed <input id="speed" type="range" min="1" max="60" value="15"></label>
+  <label>Show
+    <select id="showMode">
+      <option value="full" selected>g / f / h</option>
+      <option value="f">f only</option>
+      <option value="heat">Heatmap (by f)</option>
+      <option value="none">None</option>
+    </select>
+  </label>
+</div>
+
+<div class="legend">
+  <span><i class="swatch" style="background:#4caf50"></i>Start</span>
+  <span><i class="swatch" style="background:#f44336"></i>End</span>
+  <span><i class="swatch" style="background:#333"></i>Wall</span>
+  <span><i class="swatch" style="background:#b7f0b1"></i>Open</span>
+  <span><i class="swatch" style="background:#cfe8ff"></i>Closed</span>
+  <span><i class="swatch" style="background:#ffb347"></i>Path</span>
+</div>
+
+<canvas id="cv"></canvas>
+<div class="status" id="status">Click a cell to toggle a wall.</div>
+<div class="hint">Cell contents: top-left <b class="g">g</b> (cost so far)　center <b class="f">f</b> (total cost)　bottom-right <b class="h">h</b> (estimated cost), satisfying f = g + h.</div>
+
+<script>
+const COLS = 14, ROWS = 10, SIZE = 56;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+cv.width = COLS * SIZE;
+cv.height = ROWS * SIZE;
+
+const start = { x: 2, y: 5 };
+const end   = { x: 11, y: 5 };
+
+let grid = [];
+let openSet = [];
+let closedSet = [];
+let cameFrom = new Map();
+let gScore = new Map();
+let fScore = new Map();
+let path = [];
+let history = [];
+let done = false;
+let autoTimer = null;
+let showMode = 'full';
+
+const key = (x, y) => `${x},${y}`;
+const same = (a, b) => a.x === b.x && a.y === b.y;
+
+function initGrid() {
+  grid = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+}
+
+// Manhattan distance; admissible for four-directional movement
+function heuristic(a, b) {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+function resetSearch() {
+  openSet = [{ ...start }];
+  closedSet = [];
+  cameFrom = new Map();
+  gScore = new Map([[key(start.x, start.y), 0]]);
+  fScore = new Map([[key(start.x, start.y), heuristic(start, end)]]);
+  path = [];
+  history = [];
+  done = false;
+}
+
+function snapshot() {
+  return {
+    openSet: openSet.map(n => ({ ...n })),
+    closedSet: closedSet.map(n => ({ ...n })),
+    cameFrom: new Map(cameFrom),
+    gScore: new Map(gScore),
+    fScore: new Map(fScore),
+    path: path.map(n => ({ ...n })),
+    done
+  };
+}
+
+function restore(s) {
+  openSet = s.openSet;
+  closedSet = s.closedSet;
+  cameFrom = s.cameFrom;
+  gScore = s.gScore;
+  fScore = s.fScore;
+  path = s.path;
+  done = s.done;
+}
+
+function getNeighbors(node) {
+  const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+  const result = [];
+  for (const [dx, dy] of dirs) {
+    const nx = node.x + dx, ny = node.y + dy;
+    if (nx >= 0 && nx < COLS && ny >= 0 && ny < ROWS && grid[ny][nx] === 0) {
+      result.push({ x: nx, y: ny });
+    }
+  }
+  return result;
+}
+
+function reconstructPath(current) {
+  const p = [current];
+  while (cameFrom.has(key(current.x, current.y))) {
+    current = cameFrom.get(key(current.x, current.y));
+    p.push(current);
+  }
+  return p.reverse();
+}
+
+function aStarStep() {
+  if (done) return;
+
+  if (openSet.length === 0) {
+    done = true;
+    updateStatus('No path found');
+    return;
+  }
+
+  // Pick the node with the smallest f from the open set
+  let bestIdx = 0;
+  for (let i = 1; i < openSet.length; i++) {
+    const fi = fScore.get(key(openSet[i].x, openSet[i].y)) ?? Infinity;
+    const fb = fScore.get(key(openSet[bestIdx].x, openSet[bestIdx].y)) ?? Infinity;
+    if (fi < fb) bestIdx = i;
+  }
+
+  const current = openSet.splice(bestIdx, 1)[0];
+  const ck = key(current.x, current.y);
+
+  if (same(current, end)) {
+    path = reconstructPath(current);
+    done = true;
+    updateStatus(`Path found, length ${path.length}`);
+    return;
+  }
+
+  closedSet.push(current);
+
+  for (const n of getNeighbors(current)) {
+    const nk = key(n.x, n.y);
+    if (closedSet.some(c => same(c, n))) continue;
+
+    const tentativeG = (gScore.get(ck) ?? Infinity) + 1;
+    if (tentativeG < (gScore.get(nk) ?? Infinity)) {
+      cameFrom.set(nk, { ...current });
+      gScore.set(nk, tentativeG);
+      fScore.set(nk, tentativeG + heuristic(n, end));
+      if (!openSet.some(o => same(o, n))) openSet.push({ ...n });
+    }
+  }
+}
+
+function stepForward() {
+  if (done) { stopAuto(); return; }
+  history.push(snapshot());
+  aStarStep();
+  if (done) stopAuto();
+  draw();
+  updateStatus();
+}
+
+function stepBack() {
+  if (history.length === 0) return;
+  stopAuto();
+  restore(history.pop());
+  draw();
+  updateStatus('Stepped back');
+}
+
+function stopAuto() {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+    document.getElementById('autoBtn').textContent = 'Auto';
+  }
+}
+
+function startAuto() {
+  if (done) return;
+  const delay = 1000 / Number(document.getElementById('speed').value);
+  autoTimer = setInterval(stepForward, delay);
+  document.getElementById('autoBtn').textContent = 'Pause';
+}
+
+// Map f value to a heatmap color: smaller f = cooler (light blue), larger f = warmer (light red)
+function heatColor(f, minF, maxF) {
+  if (maxF <= minF) return '#f5f5f5';
+  const t = (f - minF) / (maxF - minF);
+  const hue = 220 - 220 * t; // 220 blue -> 0 red
+  return `hsl(${hue}, 80%, 78%)`;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const closedKeys = new Set(closedSet.map(n => key(n.x, n.y)));
+  const openKeys = new Set(openSet.map(n => key(n.x, n.y)));
+  const pathKeys = new Set(path.map(n => key(n.x, n.y)));
+
+  // Compute the f range for the heatmap
+  let minF = Infinity, maxF = -Infinity;
+  for (const [k, v] of fScore) {
+    if (v < minF) minF = v;
+    if (v > maxF) maxF = v;
+  }
+
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const k = key(x, y);
+      const isWall = grid[y][x] === 1;
+      const isOpen = openKeys.has(k);
+      const isClosed = closedKeys.has(k);
+      const isPath = pathKeys.has(k);
+      const isStart = (x === start.x && y === start.y);
+      const isEnd = (x === end.x && y === end.y);
+
+      // Background color
+      let color = '#fff';
+      if (isWall) color = '#333';
+      else if (isClosed) color = '#cfe8ff';
+      else if (isOpen) color = '#b7f0b1';
+      if (isPath) color = '#ffb347';
+      if (isStart) color = '#4caf50';
+      if (isEnd) color = '#f44336';
+
+      // Heatmap mode: override background using f value
+      if (showMode === 'heat' && !isWall && !isStart && !isEnd && (isOpen || isClosed)) {
+        const f = fScore.get(k);
+        if (f !== undefined) color = heatColor(f, minF, maxF);
+      }
+
+      // Fill the entire cell, no 1px gap
+      ctx.fillStyle = color;
+      ctx.fillRect(x * SIZE, y * SIZE, SIZE, SIZE);
+
+      if (isWall) continue;
+
+      // Start / End markers
+      if (isStart || isEnd) {
+        ctx.fillStyle = '#fff';
+        ctx.font = `bold ${Math.floor(SIZE * 0.42)}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isStart ? 'S' : 'E', x * SIZE + SIZE / 2, y * SIZE + SIZE / 2);
+        continue;
+      }
+
+      // Only show numbers for visited cells
+      if (showMode === 'none') continue;
+      if (!isOpen && !isClosed && !isPath) continue;
+
+      const g = gScore.get(k);
+      const f = fScore.get(k);
+      const h = heuristic({ x, y }, end);
+      const cx = x * SIZE;
+      const cy = y * SIZE;
+
+      if (showMode === 'f' || showMode === 'heat') {
+        // Show f only
+        if (f !== undefined) {
+          ctx.fillStyle = '#111';
+          ctx.font = `bold ${Math.floor(SIZE * 0.38)}px system-ui, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(f, cx + SIZE / 2, cy + SIZE / 2);
+        }
+      } else {
+        // full: g top-left, h bottom-right, f center
+        if (g !== undefined) {
+          ctx.fillStyle = '#1976d2';
+          ctx.font = `bold ${Math.floor(SIZE * 0.22)}px system-ui, sans-serif`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText(g, cx + 5, cy + 4);
+        }
+
+        ctx.fillStyle = '#d32f2f';
+        ctx.font = `bold ${Math.floor(SIZE * 0.22)}px system-ui, sans-serif`;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(h, cx + SIZE - 5, cy + SIZE - 4);
+
+        if (f !== undefined) {
+          ctx.fillStyle = '#111';
+          ctx.font = `bold ${Math.floor(SIZE * 0.36)}px system-ui, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(f, cx + SIZE / 2, cy + SIZE / 2);
+        }
+      }
+    }
+  }
+
+  // ===== Draw grid lines =====
+  ctx.strokeStyle = '#ddd';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= COLS; x++) {
+    ctx.moveTo(x * SIZE + 0.5, 0);
+    ctx.lineTo(x * SIZE + 0.5, cv.height);
+  }
+  for (let y = 0; y <= ROWS; y++) {
+    ctx.moveTo(0, y * SIZE + 0.5);
+    ctx.lineTo(cv.width, y * SIZE + 0.5);
+  }
+  ctx.stroke();
+}
+
+function updateStatus(msg) {
+  const el = document.getElementById('status');
+  if (msg) { el.textContent = msg; return; }
+  if (done) return;
+  el.textContent = `Open: ${openSet.length}　Closed: ${closedSet.length}　Steps: ${history.length}`;
+}
+
+function resetAll() {
+  stopAuto();
+  initGrid();
+  resetSearch();
+  draw();
+  updateStatus('Reset done');
+}
+
+function randomWalls() {
+  stopAuto();
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      if (same({ x, y }, start) || same({ x, y }, end)) { grid[y][x] = 0; continue; }
+      grid[y][x] = Math.random() < 0.25 ? 1 : 0;
+    }
+  }
+  resetSearch();
+  draw();
+  updateStatus('Random walls generated');
+}
+
+document.getElementById('stepBtn').onclick = () => { stopAuto(); stepForward(); };
+document.getElementById('backBtn').onclick = stepBack;
+document.getElementById('resetBtn').onclick = resetAll;
+document.getElementById('randomBtn').onclick = randomWalls;
+
+document.getElementById('autoBtn').onclick = () => {
+  if (autoTimer) stopAuto();
+  else startAuto();
+};
+
+document.getElementById('speed').oninput = () => {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    const delay = 1000 / Number(document.getElementById('speed').value);
+    autoTimer = setInterval(stepForward, delay);
+  }
+};
+
+document.getElementById('showMode').onchange = e => {
+  showMode = e.target.value;
+  draw();
+};
+
+cv.addEventListener('click', e => {
+  if (autoTimer) return;
+  const rect = cv.getBoundingClientRect();
+  const x = Math.floor((e.clientX - rect.left) / rect.width * COLS);
+  const y = Math.floor((e.clientY - rect.top) / rect.height * ROWS);
+  if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+  if (same({ x, y }, start) || same({ x, y }, end)) return;
+
+  grid[y][x] = grid[y][x] ? 0 : 1;
+  resetSearch();
+  draw();
+  updateStatus('Map changed, search reset');
+});
+
+resetAll();
+</script>
+</body>
+</html>
